@@ -201,6 +201,32 @@ def get_entry(module: str, entry_id: int) -> dict[str, Any]:
     return entry
 
 
+@router.get("/hydro_measure/{entry_id}/upload-eligibility")
+def hydro_upload_eligibility(entry_id: int) -> dict[str, Any]:
+    """上传资格回执：给出剖面能否上传，实际缺的是测量还是站位。"""
+    from app.services.hydro_measure import HydroMeasureService
+    service = require_service("hydro_measure")
+    if not isinstance(service, HydroMeasureService):
+        raise HTTPException(status_code=404, detail="水文测量服务不可用")
+    receipt = service.check_upload_eligibility(entry_id)
+    if receipt is None:
+        raise HTTPException(status_code=404, detail=f"水文剖面 {entry_id} 不存在或已归档")
+    return receipt
+
+
+@router.get("/data_qc/{entry_id}/assignment-check")
+def qc_assignment_check(entry_id: int) -> dict[str, Any]:
+    """派工查询：这次上传能否派工；站位确认撤销后由哪一方接手重办。"""
+    from app.services.data_qc import DataQcService
+    service = require_service("data_qc")
+    if not isinstance(service, DataQcService):
+        raise HTTPException(status_code=404, detail="数据质控服务不可用")
+    result = service.assignment_check(entry_id)
+    if result is None:
+        raise HTTPException(status_code=404, detail=f"质控记录 {entry_id} 不存在或已归档")
+    return result
+
+
 @router.post("/{module}", response_model=ActionResult)
 def create_entry(module: str, payload: EntryPayload) -> ActionResult:
     service = require_service(module)

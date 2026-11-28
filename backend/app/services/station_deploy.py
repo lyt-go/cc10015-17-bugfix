@@ -1,5 +1,11 @@
 """站位布设领域服务：布设站位需校验航次计划状态、气象海况和人员可用性。
-支持事务回滚和重试恢复。"""
+支持事务回滚和重试恢复。
+
+站位按航次身份登记（航次编号）；坐标更正会使原确认证据失效：
+- 站位回到待布设，须重新确认；
+- 关联的质控任务失去站位依据（不能继续派工/签发）；
+- 已上传剖面标记站位依据被撤销，供测量记录核对。
+"""
 from __future__ import annotations
 
 from typing import Any
@@ -12,10 +18,10 @@ class StationDeployService(BaseModuleService):
     MODULE = "station_deploy"
     ENTITY = "站位记录"
     OPERATION_TERM = "确认站位"
-    LIST_FIELDS = ["站位编号", "经纬度坐标", "水深数据", "采样类型", "计划作业时间", "实际作业时间", "布设人", "备注说明"]
+    LIST_FIELDS = ["站位编号", "航次编号", "经纬度坐标", "水深数据", "采样类型", "计划作业时间", "实际作业时间", "布设人", "备注说明"]
     REQUIRED_FIELDS = ["站位编号", "经纬度坐标", "水深数据"]
     STATUS_ORDER = ["待布设", "已布设", "已作业", "已跳过"]
-    ACTION_RULES = {"确认站位": "已布设", "开始作业": "已作业", "跳过站位": "已跳过"}
+    ACTION_RULES = {"确认站位": "已布设", "开始作业": "已作业", "跳过站位": "已跳过", "更正坐标": "待布设"}
     NEGATIVE_ACTIONS = ["跳过站位"]
 
     def run_action(self, entry_id: int, action: str) -> tuple[dict[str, Any] | None, str]:
@@ -56,7 +62,16 @@ class StationDeployService(BaseModuleService):
         tx_id = f"{self.MODULE}:{entry_id}:{action}:tx"
         store.save_snapshot(tx_id, self.MODULE, entry_id)
 
-        old_status = entry.get("status")
+        # 坐标更正：原确认证据失效，联动撤销下游站位依据
+        revoked_basis = 0
+        if action == "更正坐标":
+            entry["coord_corrected"] = True
+            if entry.get("status") in ("已布设", "已作业"):
+                entry["confirmation_revoked"] = True
+                revoked_basis = self._revoke_downstream_basis(entry)
+                # 确认被撤销后允许重新确认站位
+                store.clear_idempotent_key(f"{self.MODULE}:{entry_id}:确认站位")
+
         entry["status"] = target
         entry["pending"] = target in ("待布设", "已布设")
         entry["abnormal"] = action in self.NEGATIVE_ACTIONS
@@ -64,7 +79,40 @@ class StationDeployService(BaseModuleService):
 
         store.mark_idempotent(idempotent_key)
 
+        # 重新确认成功后，允许再次更正坐标
+        if action == "确认站位":
+            entry["confirmation_revoked"] = False
+            store.clear_idempotent_key(f"{self.MODULE}:{entry_id}:更正坐标")
+
+        if action == "更正坐标" and entry.get("confirmation_revoked"):
+            return entry, (
+                f"{self.ENTITY}已{action}，原确认证据已撤销"
+                + (f"，{revoked_basis} 份质控任务失去站位依据" if revoked_basis else "")
+            )
         return entry, f"{self.ENTITY}已{action}"
+
+    def _revoke_downstream_basis(self, station: dict[str, Any]) -> int:
+        """坐标更正撤销确认后，联动处理下游：质控任务失去站位依据。"""
+        affected = 0
+        station_id = station.get("id")
+        for qc in store.rows("data_qc"):
+            if qc.get("station_entry_id") != station_id:
+                continue
+            if qc.get("status") not in ("待质控", "质控中"):
+                continue
+            qc["station_basis_valid"] = False
+            qc["basis_revoke_reason"] = (
+                f"站位「{station.get('站位编号')}」坐标更正，原确认证据失效"
+            )
+            if qc.get("status") == "质控中":
+                # 已开但因站位问题被停的质控，可退回交测量组办更正
+                qc["stopped"] = True
+            affected += 1
+        # 已上传剖面标记站位依据被撤销，供测量记录核对
+        for profile in store.rows("hydro_measure"):
+            if profile.get("station_entry_id") == station_id and profile.get("status") == "已上传":
+                profile["station_basis_revoked"] = True
+        return affected
 
     def get_operable_stations(self) -> list[dict[str, Any]]:
         """返回当前可作业的站位列表（排除恶劣海况和人员不足影响）。"""

@@ -92,9 +92,10 @@ def test_hydro_measure_triggers_qc():
     from app.services.hydro_measure import HydroMeasureService
     svc = HydroMeasureService()
 
-    # 设置站位
+    # 设置站位（上传资格要求站位已确认）
     station_rows = _samples("station_deploy")
     station_rows[0]["站位编号"] = "STAT-TEST-2"
+    station_rows[0]["status"] = "已布设"
 
     # 设置水文记录
     hydro_rows = _samples("hydro_measure")
